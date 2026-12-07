@@ -13,6 +13,7 @@
  *  4. Partner signals: today's lead times, decline rate and quote response times tell us
  *     how busy partners are right now (only trusted for the next few weeks).
  *  5. Markup curve: translate utilization into a markup percentage.
+ *  6. Purchasing power parity: scale the markup by the price level of the delivery country.
  *
  * Run: php yieldwerk.php
  */
@@ -149,6 +150,17 @@ final class Config
     public float $maxMarkup = 60.0;
     /** @var array<string, float> delivery option → factor on the markup */
     public array $leadTimeFactor = ['express' => 1.15, 'standard' => 1.0, 'flexible' => 0.95];
+
+    /**
+     * Price level index per delivery country (EU = 100). Example values: Eurostat price
+     * level indices for household final consumption expenditure, 2024. Update yearly.
+     * @var array<string, float>
+     */
+    public array $priceLevels = ['DE' => 109.0, 'FR' => 111.0, 'PL' => 72.0, 'PT' => 87.0];
+    public string $referenceCountry = 'DE'; // prices are "home prices" for this country
+    public float $pppStrength = 0.5;        // 0 = ignore PPP, 1 = follow price levels fully
+    public float $pppMinFactor = 0.70;      // never cut the markup by more than 30 %
+    public float $pppMaxFactor = 1.10;      // never raise the markup by more than 10 %
 }
 
 final class Signals
@@ -312,11 +324,27 @@ final class CapacityPricer
         return clamp($m, $this->cfg->minMarkup, $this->cfg->maxMarkup);
     }
 
-    public function quote(float $cost, int $deliveryDay, string $leadTime = 'standard'): Quote
+    /**
+     * Purchasing power parity factor for the delivery country.
+     * Empty or unknown country → 1.0 (no adjustment), e.g. for framework contracts or tenders.
+     */
+    public function pppFactor(string $country): float
+    {
+        $levels = $this->cfg->priceLevels;
+        if ($country === '' || !isset($levels[$country])) {
+            return 1.0;
+        }
+        $relative = $levels[$country] / $levels[$this->cfg->referenceCountry];
+        $f = 1.0 - $this->cfg->pppStrength * (1.0 - $relative);
+        return clamp($f, $this->cfg->pppMinFactor, $this->cfg->pppMaxFactor);
+    }
+
+    /** @param string $country ISO code of the delivery country, '' = no PPP adjustment */
+    public function quote(float $cost, int $deliveryDay, string $leadTime = 'standard', string $country = ''): Quote
     {
         $monday = Day::mondayOf($deliveryDay);
         $util = $this->utilization($monday);
-        $factor = $this->cfg->leadTimeFactor[$leadTime] ?? 1.0;
+        $factor = ($this->cfg->leadTimeFactor[$leadTime] ?? 1.0) * $this->pppFactor($country);
         $markup = clamp($this->markup($util) * $factor, $this->cfg->minMarkup, $this->cfg->maxMarkup);
         return new Quote($util, $markup, $cost * (1.0 + $markup / 100.0));
     }
@@ -390,5 +418,15 @@ if (PHP_SAPI === 'cli' && realpath($argv[0]) === __FILE__) {
             printf("  %10.2f", $pricer->quote(2400.0, $d, $lt)->price);
         }
         printf("\n");
+    }
+
+    printf("\nPurchasing power parity: same part, delivered 2027-03-17, standard delivery\n\n");
+    printf("%-7s  %11s  %10s  %6s  %10s\n", 'Country', 'Price level', 'PPP factor', 'Markup', 'Price');
+    $cfg = new Config();
+    foreach (['DE', 'FR', 'PL', 'PT', ''] as $c) {
+        $q = $pricer->quote(2400.0, Day::of(2027, 3, 17), 'standard', $c);
+        $level = $c === '' ? '-' : sprintf('%.0f', $cfg->priceLevels[$c]);
+        printf("%-7s  %11s  %10.3f  %5.1f%%  %10.2f\n",
+            $c === '' ? '(off)' : $c, $level, $pricer->pppFactor($c), $q->markup, $q->price);
     }
 }

@@ -11,6 +11,7 @@
 //  4. Partner signals: today's lead times, decline rate and quote response times tell us
 //     how busy partners are right now (only trusted for the next few weeks).
 //  5. Markup curve: translate utilization into a markup percentage.
+//  6. Purchasing power parity: scale the markup by the price level of the delivery country.
 //
 // Run: dotnet run   (uses Yieldwerk.csproj, .NET 8 or newer, no NuGet packages)
 
@@ -119,6 +120,20 @@ public sealed class Config
     {
         [LeadTime.Express] = 1.15, [LeadTime.Standard] = 1.0, [LeadTime.Flexible] = 0.95,
     };
+
+    /// <summary>
+    /// Price level index per delivery country (EU = 100). Example values: Eurostat price
+    /// level indices for household final consumption expenditure, 2024. Update yearly.
+    /// </summary>
+    public Dictionary<string, double> PriceLevels { get; init; } = new()
+    {
+        ["DE"] = 109.0, ["FR"] = 111.0, ["PL"] = 72.0, ["PT"] = 87.0,
+    };
+
+    public string ReferenceCountry { get; init; } = "DE"; // prices are "home prices" for this country
+    public double PppStrength { get; init; } = 0.5;       // 0 = ignore PPP, 1 = follow price levels fully
+    public double PppMinFactor { get; init; } = 0.70;     // never cut the markup by more than 30 %
+    public double PppMaxFactor { get; init; } = 1.10;     // never raise the markup by more than 10 %
 }
 
 /// <param name="LeadTimeRatio">current / normal partner lead time</param>
@@ -242,10 +257,25 @@ public sealed class CapacityPricer
         return Math.Clamp(m, _cfg.MinMarkup, _cfg.MaxMarkup);
     }
 
-    public Quote Quote(double cost, long deliveryDay, LeadTime leadTime = LeadTime.Standard)
+    /// <summary>
+    /// Purchasing power parity factor for the delivery country.
+    /// Empty or unknown country → 1.0 (no adjustment), e.g. for framework contracts or tenders.
+    /// </summary>
+    public double PppFactor(string country)
+    {
+        if (country.Length == 0
+            || !_cfg.PriceLevels.TryGetValue(country, out double level)
+            || !_cfg.PriceLevels.TryGetValue(_cfg.ReferenceCountry, out double reference))
+            return 1.0;
+        double f = 1.0 - _cfg.PppStrength * (1.0 - level / reference);
+        return Math.Clamp(f, _cfg.PppMinFactor, _cfg.PppMaxFactor);
+    }
+
+    /// <param name="country">ISO code of the delivery country, "" = no PPP adjustment</param>
+    public Quote Quote(double cost, long deliveryDay, LeadTime leadTime = LeadTime.Standard, string country = "")
     {
         double util = Utilization(Day.MondayOf(deliveryDay));
-        double factor = _cfg.LeadTimeFactor.GetValueOrDefault(leadTime, 1.0);
+        double factor = _cfg.LeadTimeFactor.GetValueOrDefault(leadTime, 1.0) * PppFactor(country);
         double markup = Math.Clamp(Markup(util) * factor, _cfg.MinMarkup, _cfg.MaxMarkup);
         return new Quote(util, markup, cost * (1.0 + markup / 100.0));
     }
@@ -328,6 +358,17 @@ public static class Program
             foreach (var lt in new[] { LeadTime.Express, LeadTime.Standard, LeadTime.Flexible })
                 Console.Write($"  {pricer.Quote(2400.0, d, lt).Price,10:F2}");
             Console.Write("\n");
+        }
+
+        Console.Write("\nPurchasing power parity: same part, delivered 2027-03-17, standard delivery\n\n");
+        Console.Write($"{"Country",-7}  {"Price level",11}  {"PPP factor",10}  {"Markup",6}  {"Price",10}\n");
+        var cfg = new Config();
+        foreach (var c in new[] { "DE", "FR", "PL", "PT", "" })
+        {
+            var q = pricer.Quote(2400.0, Day.Of(2027, 3, 17), LeadTime.Standard, c);
+            string level = c.Length == 0 ? "-" : cfg.PriceLevels[c].ToString("F0");
+            string label = c.Length == 0 ? "(off)" : c;
+            Console.Write($"{label,-7}  {level,11}  {pricer.PppFactor(c),10:F3}  {q.Markup,5:F1}%  {q.Price,10:F2}\n");
         }
     }
 }

@@ -66,6 +66,8 @@ Everything else in the code exists to estimate *expected demand* and *available 
 | **ISO calendar week** | Weeks numbered 1 to 52 (sometimes 53), each starting on Monday. Example: `2027-W06`. |
 | **Standard deviation (σ)** | A measure of how much values jump around their average. Small σ = predictable, large σ = noisy. |
 | **Quantile** | The "80 % quantile" is the value that demand stays *below* in 80 % of all weeks. Planning with it builds in a safety buffer. |
+| **Purchasing power parity (PPP)** | The idea that money buys different amounts in different countries. A coffee costs more in Paris than in Lisbon. |
+| **Price level index** | A number that compares how expensive a country is. EU average = 100. Germany is about 109, Poland about 72. |
 | **Interpolation** | Estimating a value between two known points by drawing a straight line between them. |
 | **Exponential decay** | Something that shrinks by the same *proportion* every step, like a cup of coffee cooling down. |
 
@@ -73,7 +75,7 @@ Everything else in the code exists to estimate *expected demand* and *available 
 
 ## 4. How it works, step by step
 
-The program looks at every week of the planning horizon and goes through five steps.
+The program looks at every week of the planning horizon and goes through five steps. A sixth step, purchasing power parity, adjusts the final price to the customer's country.
 
 ### Step 1: The holiday calendar
 
@@ -174,6 +176,42 @@ Finally the customer can choose a **delivery option**:
 
 The markup always stays between 8 % and 60 %.
 
+### Step 6: Purchasing power parity (the customer's country)
+
+A machine shop in Poland works with a different budget than one in Germany, because prices and wages there are lower overall. If we charge everyone the German markup, we lose many Polish orders. If we charge everyone the Polish markup, we give away money in Germany.
+
+Yieldwerk therefore scales the **markup** (never the cost) by the price level of the **delivery country**. The production cost is real money we pay to a partner, so it is never discounted. Only our margin adapts.
+
+**1. How expensive is the country compared to home?**
+
+```
+relative price level = price level of the country ÷ price level of the reference country (Germany)
+
+  Poland:   72 ÷ 109 = 0.661   (things cost about two thirds of German prices)
+  France:  111 ÷ 109 = 1.018   (slightly more expensive than Germany)
+```
+
+**2. Follow that only halfway (dampening)**
+
+Following the price level fully would cut the Polish markup by a third. That is too much: our partners' costs do not get cheaper just because the customer is in Poland. A **strength** of 0.5 means we follow price differences halfway:
+
+```
+PPP factor = 1 − strength × (1 − relative price level)
+
+  Poland:  1 − 0.5 × (1 − 0.661) = 0.830   → markup × 0.83
+  France:  1 − 0.5 × (1 − 1.018) = 1.009   → markup × 1.009
+```
+
+**3. Safety limits**
+
+The factor always stays between **0.70** and **1.10**, so a country can never cut the markup by more than 30 % or raise it by more than 10 %. The minimum markup of 8 % also still applies.
+
+**4. Switching it off**
+
+If no country is passed (or an unknown one), the factor is 1.0. Use this for framework contracts, public tenders or any customer where everyone must get the same price.
+
+The price levels in the example are Eurostat price level indices for household final consumption expenditure in 2024 (EU = 100): Germany 109, France 111, Poland 72, Portugal 87. They change slowly, so updating the table once a year is enough.
+
 ---
 
 ## 5. A worked example: Chinese New Year, week 6 of 2027
@@ -219,6 +257,19 @@ Things worth noticing:
 - **Chinese New Year is the most expensive time** in the year. European demand stays high, but part of the supply disappears.
 - **August is the cheapest time.** Customers order much less (−50 %) and capacity shrinks less (−40 %). This is when an attractive offer can fill idle machines.
 - **The first weeks follow the partner signals.** In week 50 the forecast alone would give 0.71, but partners are reporting long lead times, so the result is 0.79.
+
+At the end, the output shows the same part (cost 2,400 €, delivery 17 March 2027) for different delivery countries:
+
+```
+Country  Price level  PPP factor  Markup       Price
+DE               109       1.000   24.8%     2996.12
+FR               111       1.009   25.1%     3001.59
+PL                72       0.830   20.6%     2894.94
+PT                87       0.899   22.3%     2935.96
+(off)              -       1.000   24.8%     2996.12
+```
+
+A customer in Poland pays about 100 € less than one in Germany. The capacity situation is the same for both, so all of the difference comes from the country.
 
 ---
 
@@ -268,7 +319,7 @@ Every source file has the same structure, from top to bottom:
 1. **Calendar helpers.** Dates are stored as a simple whole number: the days since 1 January 1970. That makes "add 7 days" or "is this day inside the range?" trivial.
 2. **Holiday, WeekEffect, HolidayCalendar.** Step 1.
 3. **Config, Signals, Quote.** All adjustable numbers live in `Config`.
-4. **CapacityPricer.** Steps 2 to 5. Its main methods are `forecast`, `capacity`, `utilization`, `markup` and `quote`.
+4. **CapacityPricer.** Steps 2 to 6. Its main methods are `forecast`, `capacity`, `utilization`, `markup`, `pppFactor` and `quote`. The delivery country is the last, optional argument of `quote`.
 5. **Example scenario.** Builds the calendar, creates the history, prints the plan.
 
 ---
@@ -282,6 +333,7 @@ Every source file has the same structure, from top to bottom:
 | Weekly order volume (machine hours or order value) for the past 2+ years | ERP / order database | `buildHistory()` (`BuildHistory()` in C#) |
 | Total partner capacity per week | Partner master data, audits | `Config.baseCapacity` |
 | Holiday dates, especially Chinese New Year | Calendar, partner announcements | `buildCalendar()` (`BuildCalendar()` in C#) |
+| Price level index per delivery country | Eurostat (dataset `prc_ppp_ind`) or World Bank | `Config.priceLevels` |
 | Lead times, decline rate, response times | Quote and RFQ system | `Signals` |
 
 ### Numbers you can tune (all in `Config`)
@@ -295,6 +347,9 @@ Every source file has the same structure, from top to bottom:
 | `signalDecayWeeks` | 4 | your partner signals stay valid for longer |
 | `markupCurve` | 8 % … 60 % | the market accepts higher prices when capacity is short |
 | `leadTimeFactor` | 1.15 / 1.00 / 0.95 | you want to reward flexibility more strongly |
+| `pppStrength` | 0.5 | you want prices to follow each country's price level more closely (0 switches PPP off everywhere) |
+| `pppMinFactor` / `pppMaxFactor` | 0.70 / 1.10 | you are willing to give larger country discounts or charge larger premiums |
+| `referenceCountry` | DE | your "home prices" are set for another country |
 
 The capacity and demand losses for each holiday are set in `buildCalendar()`. The best way to set them is to look at what actually happened in the last two years.
 
@@ -312,6 +367,8 @@ This is deliberately a **starter version**. It is simple enough to explain to a 
 - **The markup curve is set by hand.** A more advanced method computes a **bid price** (the value of one more hour of capacity) with linear programming. It replaces the fixed curve with a price that follows from the actual bottleneck. The open-source solver *HiGHS* is available for PHP, Rust, Go and C#.
 - **No learning about customers.** Some customers are price-sensitive, others are not. A **multi-armed bandit** (e.g. Thompson sampling) can test slightly different markups and learn from the accept/reject decisions.
 - **The forecast is simple.** With more data, methods such as SARIMAX or Prophet can capture trends and holidays more precisely.
+- **PPP arbitrage.** A large company could order through a subsidiary in a cheaper country. Always use the **delivery country**, not the billing address, and check it against the shipping documents.
+- **PPP and equal treatment.** In public tenders and some framework contracts, different prices by country may not be allowed. Pass no country for these customers.
 - **Fairness.** Prices that change every week can confuse loyal customers. Consider guaranteeing prices for framework contracts and applying dynamic markups only to one-off orders.
 
 ---

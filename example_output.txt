@@ -65,3 +65,12 @@ Delivery    Holiday              express    standard    flexible
 2027-02-10  Chinese New Year     3388.74     3259.77     3216.78
 2027-03-17                       3085.54     2996.12     2966.31
 2027-08-11  Summer shutdown      2786.23     2735.86     2719.06
+
+Purchasing power parity: same part, delivered 2027-03-17, standard delivery
+
+Country  Price level  PPP factor  Markup       Price
+DE               109       1.000   24.8%     2996.12
+FR               111       1.009   25.1%     3001.59
+PL                72       0.830   20.6%     2894.94
+PT                87       0.899   22.3%     2935.96
+(off)              -       1.000   24.8%     2996.12

@@ -11,6 +11,7 @@
 //!  4. Partner signals: today's lead times, decline rate and quote response times tell us
 //!     how busy partners are right now (only trusted for the next few weeks).
 //!  5. Markup curve: translate utilization into a markup percentage.
+//!  6. Purchasing power parity: scale the markup by the price level of the delivery country.
 //!
 //! Build and run: rustc -O --edition 2021 yieldwerk.rs && ./yieldwerk
 //! No external crates needed.
@@ -147,6 +148,13 @@ pub struct Config {
     pub markup_curve: Vec<(f64, f64)>, // utilization → markup in %
     pub min_markup: f64,
     pub max_markup: f64,
+    /// Price level index per delivery country (EU = 100). Example values: Eurostat price
+    /// level indices for household final consumption expenditure, 2024. Update yearly.
+    pub price_levels: Vec<(&'static str, f64)>,
+    pub reference_country: &'static str, // prices are "home prices" for this country
+    pub ppp_strength: f64,               // 0 = ignore PPP, 1 = follow price levels fully
+    pub ppp_min_factor: f64,             // never cut the markup by more than 30 %
+    pub ppp_max_factor: f64,             // never raise the markup by more than 10 %
 }
 
 impl Default for Config {
@@ -162,12 +170,21 @@ impl Default for Config {
             ],
             min_markup: 8.0,
             max_markup: 60.0,
+            price_levels: vec![("DE", 109.0), ("FR", 111.0), ("PL", 72.0), ("PT", 87.0)],
+            reference_country: "DE",
+            ppp_strength: 0.5,
+            ppp_min_factor: 0.70,
+            ppp_max_factor: 1.10,
         }
     }
 }
 
 impl Config {
     /// Delivery option → factor on the markup
+    pub fn price_level(&self, country: &str) -> Option<f64> {
+        self.price_levels.iter().find(|(c, _)| *c == country).map(|&(_, v)| v)
+    }
+
     fn lead_time_factor(&self, lt: LeadTime) -> f64 {
         match lt {
             LeadTime::Express => 1.15,
@@ -322,10 +339,24 @@ impl CapacityPricer {
         clamp(m, self.cfg.min_markup, self.cfg.max_markup)
     }
 
-    pub fn quote(&self, cost: f64, delivery_day: i64, lt: LeadTime) -> Quote {
+    /// Purchasing power parity factor for the delivery country.
+    /// Empty or unknown country → 1.0 (no adjustment), e.g. for framework contracts or tenders.
+    pub fn ppp_factor(&self, country: &str) -> f64 {
+        let (Some(level), Some(reference)) =
+            (self.cfg.price_level(country), self.cfg.price_level(self.cfg.reference_country))
+        else {
+            return 1.0;
+        };
+        let relative = level / reference;
+        let f = 1.0 - self.cfg.ppp_strength * (1.0 - relative);
+        clamp(f, self.cfg.ppp_min_factor, self.cfg.ppp_max_factor)
+    }
+
+    /// `country`: ISO code of the delivery country, "" = no PPP adjustment.
+    pub fn quote(&self, cost: f64, delivery_day: i64, lt: LeadTime, country: &str) -> Quote {
         let util = self.utilization(day::monday_of(delivery_day));
         let markup = clamp(
-            self.markup(util) * self.cfg.lead_time_factor(lt),
+            self.markup(util) * self.cfg.lead_time_factor(lt) * self.ppp_factor(country),
             self.cfg.min_markup,
             self.cfg.max_markup,
         );
@@ -403,8 +434,18 @@ fn main() {
         let names = pricer.holidays(day::monday_of(d)).names.join(", ");
         print!("{:<10}  {:<16}", day::format(d), names);
         for lt in [LeadTime::Express, LeadTime::Standard, LeadTime::Flexible] {
-            print!("  {:>10.2}", pricer.quote(2400.0, d, lt).price);
+            print!("  {:>10.2}", pricer.quote(2400.0, d, lt, "").price);
         }
         println!();
+    }
+
+    println!("\nPurchasing power parity: same part, delivered 2027-03-17, standard delivery\n");
+    println!("{:<7}  {:>11}  {:>10}  {:>6}  {:>10}", "Country", "Price level", "PPP factor", "Markup", "Price");
+    let cfg = Config::default();
+    for c in ["DE", "FR", "PL", "PT", ""] {
+        let q = pricer.quote(2400.0, day::of(2027, 3, 17), LeadTime::Standard, c);
+        let level = cfg.price_level(c).map_or("-".to_string(), |v| format!("{:.0}", v));
+        println!("{:<7}  {:>11}  {:>10.3}  {:>5.1}%  {:>10.2}",
+            if c.is_empty() { "(off)" } else { c }, level, pricer.ppp_factor(c), q.markup, q.price);
     }
 }

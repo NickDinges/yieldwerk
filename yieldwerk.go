@@ -11,6 +11,7 @@
 //  4. Partner signals: today's lead times, decline rate and quote response times tell us
 //     how busy partners are right now (only trusted for the next few weeks).
 //  5. Markup curve: translate utilization into a markup percentage.
+//  6. Purchasing power parity: scale the markup by the price level of the delivery country.
 //
 // Run: go run yieldwerk.go
 // Only the standard library is used.
@@ -135,6 +136,14 @@ type Config struct {
 	MinMarkup        float64
 	MaxMarkup        float64
 	LeadTimeFactor   map[LeadTime]float64 // delivery option → factor on the markup
+
+	// Price level index per delivery country (EU = 100). Example values: Eurostat price
+	// level indices for household final consumption expenditure, 2024. Update yearly.
+	PriceLevels      map[string]float64
+	ReferenceCountry string  // prices are "home prices" for this country
+	PPPStrength      float64 // 0 = ignore PPP, 1 = follow price levels fully
+	PPPMinFactor     float64 // never cut the markup by more than 30 %
+	PPPMaxFactor     float64 // never raise the markup by more than 10 %
 }
 
 func DefaultConfig() Config {
@@ -147,9 +156,14 @@ func DefaultConfig() Config {
 		MarkupCurve: [][2]float64{
 			{0.00, 8.0}, {0.50, 12.0}, {0.70, 18.0}, {0.85, 25.0}, {1.00, 40.0}, {1.20, 60.0},
 		},
-		MinMarkup:      8,
-		MaxMarkup:      60,
-		LeadTimeFactor: map[LeadTime]float64{Express: 1.15, Standard: 1.0, Flexible: 0.95},
+		MinMarkup:        8,
+		MaxMarkup:        60,
+		LeadTimeFactor:   map[LeadTime]float64{Express: 1.15, Standard: 1.0, Flexible: 0.95},
+		PriceLevels:      map[string]float64{"DE": 109, "FR": 111, "PL": 72, "PT": 87},
+		ReferenceCountry: "DE",
+		PPPStrength:      0.5,
+		PPPMinFactor:     0.70,
+		PPPMaxFactor:     1.10,
 	}
 }
 
@@ -314,13 +328,26 @@ func (p *CapacityPricer) Markup(util float64) float64 {
 	return clamp(m, p.cfg.MinMarkup, p.cfg.MaxMarkup)
 }
 
-func (p *CapacityPricer) Quote(cost float64, deliveryDay int64, lt LeadTime) Quote {
+// PPPFactor returns the purchasing power parity factor for the delivery country.
+// Empty or unknown country → 1.0 (no adjustment), e.g. for framework contracts or tenders.
+func (p *CapacityPricer) PPPFactor(country string) float64 {
+	level, ok := p.cfg.PriceLevels[country]
+	reference, okRef := p.cfg.PriceLevels[p.cfg.ReferenceCountry]
+	if country == "" || !ok || !okRef {
+		return 1.0
+	}
+	f := 1 - p.cfg.PPPStrength*(1-level/reference)
+	return clamp(f, p.cfg.PPPMinFactor, p.cfg.PPPMaxFactor)
+}
+
+// Quote prices a part. country: ISO code of the delivery country, "" = no PPP adjustment.
+func (p *CapacityPricer) Quote(cost float64, deliveryDay int64, lt LeadTime, country string) Quote {
 	util := p.Utilization(mondayOf(deliveryDay))
 	f, ok := p.cfg.LeadTimeFactor[lt]
 	if !ok {
 		f = 1.0
 	}
-	markup := clamp(p.Markup(util)*f, p.cfg.MinMarkup, p.cfg.MaxMarkup)
+	markup := clamp(p.Markup(util)*f*p.PPPFactor(country), p.cfg.MinMarkup, p.cfg.MaxMarkup)
 	return Quote{util, markup, cost * (1 + markup/100)}
 }
 
@@ -388,8 +415,20 @@ func main() {
 		names := strings.Join(pricer.Holidays(mondayOf(d)).Names, ", ")
 		fmt.Printf("%-10s  %-16s", dayFormat(d), names)
 		for _, lt := range []LeadTime{Express, Standard, Flexible} {
-			fmt.Printf("  %10.2f", pricer.Quote(2400, d, lt).Price)
+			fmt.Printf("  %10.2f", pricer.Quote(2400, d, lt, "").Price)
 		}
 		fmt.Println()
+	}
+
+	fmt.Printf("\nPurchasing power parity: same part, delivered 2027-03-17, standard delivery\n\n")
+	fmt.Printf("%-7s  %11s  %10s  %6s  %10s\n", "Country", "Price level", "PPP factor", "Markup", "Price")
+	cfg := DefaultConfig()
+	for _, c := range []string{"DE", "FR", "PL", "PT", ""} {
+		q := pricer.Quote(2400, dayOf(2027, 3, 17), Standard, c)
+		level, label := "-", "(off)"
+		if c != "" {
+			level, label = fmt.Sprintf("%.0f", cfg.PriceLevels[c]), c
+		}
+		fmt.Printf("%-7s  %11s  %10.3f  %5.1f%%  %10.2f\n", label, level, pricer.PPPFactor(c), q.Markup, q.Price)
 	}
 }
